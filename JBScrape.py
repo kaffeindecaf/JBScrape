@@ -15,7 +15,111 @@ Usage:
     python JBScrape.py --no-ocr                  # Disable photo OCR
     python JBScrape.py --no-headless             # Show browser
     python JBScrape.py --note                    # Create Notes app entry
+
+Missing dependencies (selenium, webdriver-manager, pillow, pytesseract)
+are installed automatically on first run.
 """
+
+import argparse
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from collections import OrderedDict
+from datetime import datetime
+from urllib.parse import quote_plus
+
+# ==================== Dependency Bootstrap ====================
+# Missing third-party modules are installed automatically before they are
+# imported, so the script works on a fresh machine with no manual pip steps.
+
+REQUIRED_PACKAGES = ['selenium', 'webdriver-manager']
+OPTIONAL_PACKAGES = ['pillow', 'pytesseract']
+
+
+def _module_importable(pkg):
+    """True if a package can be imported (webdriver-manager -> webdriver_manager)."""
+    import_name = {'pillow': 'PIL'}.get(pkg, pkg.replace('-', '_'))
+    try:
+        __import__(import_name)
+        return True
+    except ImportError:
+        return False
+
+
+def _pip_install(packages):
+    """Install packages, trying progressively more permissive strategies so it
+    works whether the user owns the environment or the system is PEP 668
+    (externally-managed) locked."""
+    strategies = [
+        [sys.executable, '-m', 'pip', 'install'],
+        [sys.executable, '-m', 'pip', 'install', '--user'],
+        [sys.executable, '-m', 'pip', 'install', '--user', '--break-system-packages'],
+        [sys.executable, '-m', 'pip', 'install', '--break-system-packages'],
+    ]
+    last_err = None
+    for base in strategies:
+        try:
+            cmd = base + list(packages)
+            print(f"  $ {' '.join(cmd)}")
+            subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+            return True
+        except Exception as e:
+            last_err = e
+    # Last resort: bare pip/pip3 commands
+    for pip_bin in ('pip3', 'pip'):
+        for extra in ([], ['--user'], ['--user', '--break-system-packages']):
+            try:
+                cmd = [pip_bin, 'install'] + extra + list(packages)
+                print(f"  $ {' '.join(cmd)}")
+                subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+                return True
+            except Exception as e:
+                last_err = e
+    print(f"  (install failed: {last_err})")
+    return False
+
+
+def ensure_dependencies():
+    """Auto-install required and optional modules. Exits with a clear message
+    only if a hard requirement cannot be installed."""
+    missing = [p for p in REQUIRED_PACKAGES if not _module_importable(p)]
+    if missing:
+        print(f"Missing required module(s): {', '.join(missing)}")
+        print("Installing automatically...")
+        if not _pip_install(missing):
+            print(f"\nERROR: could not auto-install {', '.join(missing)}.\n"
+                  f"Run manually:  pip install {' '.join(missing)}")
+            sys.exit(1)
+        still_missing = [p for p in missing if not _module_importable(p)]
+        if still_missing:
+            print(f"\nERROR: {', '.join(still_missing)} still not importable.\n"
+                  f"Run manually:  pip install {' '.join(still_missing)}")
+            sys.exit(1)
+
+    ocr_missing = [p for p in OPTIONAL_PACKAGES if not _module_importable(p)]
+    if ocr_missing:
+        print(f"Installing optional OCR module(s): {', '.join(ocr_missing)}")
+        if not _pip_install(ocr_missing):
+            print("  (OCR will be disabled unless installed manually: "
+                  f"pip install {' '.join(ocr_missing)})")
+
+    if not shutil.which('tesseract'):
+        print("WARNING: the 'tesseract' OCR binary was not found.\n"
+              "         OCR reads iOS versions from listing photos and needs it.\n"
+              "         Install with:  sudo apt install tesseract-ocr   (Debian/Ubuntu)\n"
+              "         or:            brew install tesseract           (macOS)\n"
+              "         Running without OCR for now.")
+
+
+ensure_dependencies()
+
+# ==================== Third-party imports (ensured above) ====================
 
 from selenium import webdriver
 from selenium.webdriver.common.by import By
@@ -25,23 +129,13 @@ from selenium.webdriver.firefox.options import Options as FirefoxOptions
 from selenium.webdriver.firefox.service import Service as FirefoxService
 from webdriver_manager.chrome import ChromeDriverManager
 from webdriver_manager.firefox import GeckoDriverManager
-import json
-import time
-import re
-import os
-import io
-import subprocess
-import urllib.request
-from datetime import datetime
-from urllib.parse import quote_plus
-from collections import OrderedDict
-import argparse
 
-# Optional OCR stack (only required when --ocr is used)
+# Optional OCR stack (only truly required when OCR runs); also requires the
+# external tesseract binary, which cannot be pip-installed.
 try:
     from PIL import Image
     import pytesseract
-    _OCR_OK = True
+    _OCR_OK = bool(shutil.which('tesseract'))
 except Exception:
     _OCR_OK = False
 
@@ -64,8 +158,10 @@ class JBScraper:
         # A12/A13 mode: iPhone XS/XR and later, up to iOS 26.0.1 (for checkm8 compatibility)
         self.a12_a13 = a12_a13
         if ocr and not _OCR_OK:
-            print("WARNING: OCR is enabled but Pillow/pytesseract are not installed. "
-                  "Install with: pip install pillow pytesseract  (and: brew install tesseract). "
+            print("WARNING: OCR is enabled but unavailable "
+                  "(Pillow/pytesseract not importable or the 'tesseract' binary is missing). "
+                  "Install with: pip install pillow pytesseract  and: "
+                  "sudo apt install tesseract-ocr  (or: brew install tesseract). "
                   "Continuing without OCR (pass --no-ocr to silence this).")
 
     def _fix_chromedriver_macos(self, driver_path):
@@ -115,6 +211,7 @@ class JBScraper:
             try:
                 service = ChromeService(driver_path)
                 self.driver = webdriver.Chrome(service=service, options=chrome_options)
+                self._apply_driver_settings()
                 return  # Success
             except Exception as e:
                 last_error = e
@@ -124,6 +221,7 @@ class JBScraper:
                         try:
                             service = ChromeService(driver_path)
                             self.driver = webdriver.Chrome(service=service, options=chrome_options)
+                            self._apply_driver_settings()
                             return  # Success after fix
                         except Exception as retry_error:
                             last_error = retry_error
@@ -166,6 +264,7 @@ class JBScraper:
             try:
                 service = FirefoxService(driver_path)
                 self.driver = webdriver.Firefox(service=service, options=firefox_options)
+                self._apply_driver_settings()
                 return  # Success
             except Exception as e:
                 last_error = e
@@ -176,15 +275,54 @@ class JBScraper:
             "On Linux, install geckodriver: apt install firefox-geckodriver (or put it in PATH)."
         )
 
+    def _apply_driver_settings(self):
+        """Sanity limits so a hung page can't stall the whole run."""
+        self.driver.set_page_load_timeout(60)
+        self.driver.set_script_timeout(30)
+
     def _init_browser(self):
-        """Initialize browser on demand"""
+        """Initialize the requested browser, falling back to the other
+        engine if it cannot start (missing binary, driver mismatch, etc)."""
         if self.driver:
             return
 
-        if self.browser == 'firefox':
-            self._init_firefox()
-        else:
-            self._init_chrome()
+        engines = (['firefox', 'chrome'] if self.browser == 'firefox'
+                   else ['chrome', 'firefox'])
+        last_error = None
+        for name in engines:
+            try:
+                if name == 'firefox':
+                    self._init_firefox()
+                else:
+                    self._init_chrome()
+                self.browser = name
+                print(f"Using {name}.")
+                return
+            except Exception as e:
+                last_error = e
+                if name == self.browser:
+                    print(f"WARNING: could not start {self.browser}: {e}")
+                    print("  Trying the other browser instead...")
+
+        raise RuntimeError(
+            f"Could not start any browser. Last error: {last_error}\n"
+            "Install Chrome (or Chromium) or Firefox plus its driver:\n"
+            "  Debian/Ubuntu: sudo apt install chromium-driver  (or firefox-geckodriver)\n"
+            "  macOS:         brew install --cask chromedriver   (or geckodriver)"
+        )
+
+    def _get(self, url, retries=3, wait=2.0):
+        """Navigate to a URL with retries and a sanity timeout."""
+        for attempt in range(1, retries + 1):
+            try:
+                self.driver.get(url)
+                time.sleep(wait)
+                return True
+            except Exception as e:
+                if attempt < retries:
+                    print(f"  Page load failed (attempt {attempt}/{retries}): {e}")
+                    time.sleep(wait * attempt)
+        return False
 
     def close(self):
         """Close browser"""
@@ -513,8 +651,8 @@ class JBScraper:
             return None
         try:
             if navigate:
-                self.driver.get(listing_url)
-                time.sleep(1.5)
+                if not self._get(listing_url, retries=2, wait=1.5):
+                    return None
             targets = set(self.target_majors(major_versions))
             for image_url in self._collect_page_image_urls():
                 text = self._ocr_image_bytes(self._download_image(image_url))
@@ -564,8 +702,8 @@ class JBScraper:
                 url = f"https://www.ebay.com/sch/i.html?_nkw={encoded_query}&_sacat=9355&LH_ItemCondition=3000&_pgn={page}"
 
                 try:
-                    self.driver.get(url)
-                    time.sleep(2)
+                    if not self._get(url, wait=2):
+                        break
 
                     # Find listings - try multiple selectors
                     items = self.driver.find_elements(By.CSS_SELECTOR, 'li[data-listingid]')
@@ -773,8 +911,8 @@ class JBScraper:
             url = f"https://swappa.com/listings/{model}"
 
             try:
-                self.driver.get(url)
-                time.sleep(2)
+                if not self._get(url, wait=2):
+                    continue
 
                 # Get listing URLs
                 listing_links = self.driver.find_elements(
@@ -826,8 +964,8 @@ class JBScraper:
         Extracts from JSON-LD and Damage Description, NOT from comments.
         """
         try:
-            self.driver.get(listing_url)
-            time.sleep(1.5)
+            if not self._get(listing_url, retries=2, wait=1.5):
+                return None
 
             seller_text = ""
 
@@ -1167,7 +1305,7 @@ def interactive_mode():
     return major_versions, sites, show_browser, create_note, use_ocr, use_legacy, use_a12_a13, browser
 
 
-def main():
+def _run():
     parser = argparse.ArgumentParser(
         description='JBScrape - Find jailbreakable iPhones (iOS 16.0-16.7.2, iOS 17.0-17.3.1)',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1281,6 +1419,20 @@ Examples:
         scraper.create_notes_entry(processed, title)
 
     print(f"\nDone! Found {len(all_listings)} total listings.")
+
+
+def main():
+    """Entry point with top-level error handling."""
+    try:
+        _run()
+    except KeyboardInterrupt:
+        print("\n\nInterrupted by user. Browser has been closed.")
+        sys.exit(130)
+    except SystemExit:
+        raise
+    except Exception as e:
+        print(f"\nFATAL ERROR: {e}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
